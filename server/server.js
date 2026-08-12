@@ -2,6 +2,7 @@ require('dotenv').config();
 const express = require('express');
 const mongoose = require('mongoose');
 const cors = require('cors');
+const fs = require('fs');
 const authRoutes = require('./routes/authRoutes');
 const medicineRoutes = require('./routes/medicineRoutes');
 const orderRoutes = require('./routes/orderRoutes');
@@ -10,6 +11,11 @@ const reminderRoutes = require('./routes/reminderRoutes');
 const interactionRoutes = require('./routes/interactionRoutes');
 const chatbotRoutes = require('./routes/chatbotRoutes');
 const { startReminderScheduler } = require('./utils/reminderScheduler');
+
+// Ensure the uploads folder exists (it's git-ignored, so it won't exist on a fresh deploy)
+if (!fs.existsSync('uploads')) {
+  fs.mkdirSync('uploads');
+}
 
 const app = express();
 
