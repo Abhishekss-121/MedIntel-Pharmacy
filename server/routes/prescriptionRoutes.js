@@ -41,40 +41,26 @@ async function preprocessImagePDF(inputPath) {
   return outputPath;
 }
 
+// Reduced resolution (2000px instead of 2600-3200px) to control memory usage on
+// low-memory hosting (Render free tier = 512MB)
 async function preprocessImageDirect(inputPath) {
   const outputPath = inputPath + '-processed.png';
   await sharp(inputPath)
-    .resize({ width: 2600 })
+    .resize({ width: 2000 })
     .grayscale()
     .normalize()
     .linear(1.35, -25)
-    .median(1)
-    .sharpen({ sigma: 1.8 })
-    .toFile(outputPath);
-  return outputPath;
-}
-
-async function preprocessImageMaxRes(inputPath) {
-  const outputPath = inputPath + '-maxres.png';
-  await sharp(inputPath)
-    .resize({ width: 3200 })
-    .grayscale()
-    .normalize()
-    .linear(1.3, -20)
     .sharpen({ sigma: 1.5 })
     .toFile(outputPath);
   return outputPath;
 }
 
-// New: high-res, denoised, then hard-binarized variant - combines the
-// resolution/denoising improvements from later rounds with the binarization
-// technique that worked well on cleaner PDF-rendered pages
 async function preprocessImageBinarized(inputPath) {
   const outputPath = inputPath + '-binarized.png';
   await sharp(inputPath)
-    .resize({ width: 3200 })
+    .resize({ width: 2000 })
     .grayscale()
-    .median(2)
+    .median(1)
     .normalize()
     .sharpen({ sigma: 1.2 })
     .threshold(140)
@@ -87,37 +73,30 @@ async function runOCRSingle(imagePath) {
   return result.data.text;
 }
 
-// Six-pass OCR - the maximum configuration:
-// 1) dense block, 2) spaced lines, 3) sparse scattered text,
-// 4) dictionary-free, 5) extra-high-res LSTM-only, 6) denoised + binarized
-async function runOCRMax(imagePath, maxResPath, binarizedPath) {
-  const [result1, result2, result3, result4, result5, result6] = await Promise.all([
-    Tesseract.recognize(imagePath, 'eng', { tessedit_pageseg_mode: '6' }),
-    Tesseract.recognize(imagePath, 'eng', { tessedit_pageseg_mode: '4' }),
-    Tesseract.recognize(imagePath, 'eng', { tessedit_pageseg_mode: '11' }),
-    Tesseract.recognize(imagePath, 'eng', {
-      tessedit_pageseg_mode: '6',
-      load_system_dawg: '0',
-      load_freq_dawg: '0',
-      load_punc_dawg: '0',
-      load_number_dawg: '0'
-    }),
-    Tesseract.recognize(maxResPath, 'eng', {
-      tessedit_pageseg_mode: '11',
-      tessedit_ocr_engine_mode: '1',
-      load_system_dawg: '0',
-      load_freq_dawg: '0'
-    }),
-    Tesseract.recognize(binarizedPath, 'eng', {
-      tessedit_pageseg_mode: '11',
-      load_system_dawg: '0',
-      load_freq_dawg: '0'
-    })
-  ]);
-  const texts = [
-    result1.data.text, result2.data.text, result3.data.text,
-    result4.data.text, result5.data.text, result6.data.text
-  ];
+// Runs OCR passes SEQUENTIALLY (one at a time) instead of in parallel.
+// This uses significantly less peak memory - each Tesseract worker fully
+// releases its memory before the next one starts, which is essential on
+// memory-constrained hosting (free tier = 512MB RAM).
+async function runOCRSequential(processedPath, binarizedPath) {
+  const texts = [];
+
+  const r1 = await Tesseract.recognize(processedPath, 'eng', { tessedit_pageseg_mode: '6' });
+  texts.push(r1.data.text);
+
+  const r2 = await Tesseract.recognize(processedPath, 'eng', {
+    tessedit_pageseg_mode: '6',
+    load_system_dawg: '0',
+    load_freq_dawg: '0'
+  });
+  texts.push(r2.data.text);
+
+  const r3 = await Tesseract.recognize(binarizedPath, 'eng', {
+    tessedit_pageseg_mode: '11',
+    load_system_dawg: '0',
+    load_freq_dawg: '0'
+  });
+  texts.push(r3.data.text);
+
   const combinedForMatching = texts.join('\n');
   const displayText = texts.reduce((longest, t) => (t.trim().length > longest.trim().length ? t : longest), '');
   return { combinedForMatching, displayText };
@@ -232,13 +211,11 @@ router.post('/upload', protect, upload.single('prescription'), async (req, res) 
       }
     } else if (mimeType.startsWith('image/')) {
       const processedPath = await preprocessImageDirect(filePath);
-      const maxResPath = await preprocessImageMaxRes(filePath);
       const binarizedPath = await preprocessImageBinarized(filePath);
-      const ocrResult = await runOCRMax(processedPath, maxResPath, binarizedPath);
+      const ocrResult = await runOCRSequential(processedPath, binarizedPath);
       extractedText = ocrResult.combinedForMatching;
       displayText = ocrResult.displayText;
       fs.unlink(processedPath, () => {});
-      fs.unlink(maxResPath, () => {});
       fs.unlink(binarizedPath, () => {});
     } else {
       return res.status(400).json({ message: 'Unsupported file type. Please upload a JPG, PNG, or PDF.' });
