@@ -8,6 +8,11 @@ const fs = require('fs');
 const Medicine = require('../models/Medicine');
 const { protect } = require('../middleware/authMiddleware');
 
+// Render sets this environment variable automatically. If it's not present,
+// we're running locally (on your laptop) where memory isn't constrained,
+// so we use the strongest possible OCR configuration.
+const IS_LOW_MEMORY_HOST = !!process.env.RENDER;
+
 const storage = multer.diskStorage({
   destination: (req, file, cb) => {
     cb(null, 'uploads/');
@@ -41,15 +46,27 @@ async function preprocessImagePDF(inputPath) {
   return outputPath;
 }
 
-// Reduced resolution (2000px instead of 2600-3200px) to control memory usage on
-// low-memory hosting (Render free tier = 512MB)
 async function preprocessImageDirect(inputPath) {
   const outputPath = inputPath + '-processed.png';
+  const width = IS_LOW_MEMORY_HOST ? 2000 : 2600;
   await sharp(inputPath)
-    .resize({ width: 2000 })
+    .resize({ width })
     .grayscale()
     .normalize()
     .linear(1.35, -25)
+    .median(1)
+    .sharpen({ sigma: 1.8 })
+    .toFile(outputPath);
+  return outputPath;
+}
+
+async function preprocessImageMaxRes(inputPath) {
+  const outputPath = inputPath + '-maxres.png';
+  await sharp(inputPath)
+    .resize({ width: 3200 })
+    .grayscale()
+    .normalize()
+    .linear(1.3, -20)
     .sharpen({ sigma: 1.5 })
     .toFile(outputPath);
   return outputPath;
@@ -57,10 +74,11 @@ async function preprocessImageDirect(inputPath) {
 
 async function preprocessImageBinarized(inputPath) {
   const outputPath = inputPath + '-binarized.png';
+  const width = IS_LOW_MEMORY_HOST ? 2000 : 3200;
   await sharp(inputPath)
-    .resize({ width: 2000 })
+    .resize({ width })
     .grayscale()
-    .median(1)
+    .median(IS_LOW_MEMORY_HOST ? 1 : 2)
     .normalize()
     .sharpen({ sigma: 1.2 })
     .threshold(140)
@@ -73,11 +91,39 @@ async function runOCRSingle(imagePath) {
   return result.data.text;
 }
 
-// Runs OCR passes SEQUENTIALLY (one at a time) instead of in parallel.
-// This uses significantly less peak memory - each Tesseract worker fully
-// releases its memory before the next one starts, which is essential on
-// memory-constrained hosting (free tier = 512MB RAM).
-async function runOCRSequential(processedPath, binarizedPath) {
+// Local machine (your laptop): full 6-pass configuration, run in parallel for speed
+async function runOCRFull(processedPath, maxResPath, binarizedPath) {
+  const [r1, r2, r3, r4, r5, r6] = await Promise.all([
+    Tesseract.recognize(processedPath, 'eng', { tessedit_pageseg_mode: '6' }),
+    Tesseract.recognize(processedPath, 'eng', { tessedit_pageseg_mode: '4' }),
+    Tesseract.recognize(processedPath, 'eng', { tessedit_pageseg_mode: '11' }),
+    Tesseract.recognize(processedPath, 'eng', {
+      tessedit_pageseg_mode: '6',
+      load_system_dawg: '0',
+      load_freq_dawg: '0',
+      load_punc_dawg: '0',
+      load_number_dawg: '0'
+    }),
+    Tesseract.recognize(maxResPath, 'eng', {
+      tessedit_pageseg_mode: '11',
+      tessedit_ocr_engine_mode: '1',
+      load_system_dawg: '0',
+      load_freq_dawg: '0'
+    }),
+    Tesseract.recognize(binarizedPath, 'eng', {
+      tessedit_pageseg_mode: '11',
+      load_system_dawg: '0',
+      load_freq_dawg: '0'
+    })
+  ]);
+  const texts = [r1.data.text, r2.data.text, r3.data.text, r4.data.text, r5.data.text, r6.data.text];
+  const combinedForMatching = texts.join('\n');
+  const displayText = texts.reduce((longest, t) => (t.trim().length > longest.trim().length ? t : longest), '');
+  return { combinedForMatching, displayText };
+}
+
+// Render (low memory): 3-pass configuration, run sequentially to control peak memory
+async function runOCRLite(processedPath, binarizedPath) {
   const texts = [];
 
   const r1 = await Tesseract.recognize(processedPath, 'eng', { tessedit_pageseg_mode: '6' });
@@ -212,7 +258,16 @@ router.post('/upload', protect, upload.single('prescription'), async (req, res) 
     } else if (mimeType.startsWith('image/')) {
       const processedPath = await preprocessImageDirect(filePath);
       const binarizedPath = await preprocessImageBinarized(filePath);
-      const ocrResult = await runOCRSequential(processedPath, binarizedPath);
+
+      let ocrResult;
+      if (IS_LOW_MEMORY_HOST) {
+        ocrResult = await runOCRLite(processedPath, binarizedPath);
+      } else {
+        const maxResPath = await preprocessImageMaxRes(filePath);
+        ocrResult = await runOCRFull(processedPath, maxResPath, binarizedPath);
+        fs.unlink(maxResPath, () => {});
+      }
+
       extractedText = ocrResult.combinedForMatching;
       displayText = ocrResult.displayText;
       fs.unlink(processedPath, () => {});
